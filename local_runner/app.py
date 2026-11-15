@@ -31,6 +31,8 @@ templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 
 # Global task tracker for background index builds (persisted to disk)
 _index_build_tasks: dict[str, dict] = {}  # task_id -> {status, error, start_time}
+# Library filenames currently being written to disk by an upload request (locked against delete)
+_uploading: set[str] = set()
 
 def _get_index_tasks_file():
     """Get the path to the persisted task state file."""
@@ -406,8 +408,7 @@ async def _save_single_upload(job, file: UploadFile, name: str):
 async def settings_page(request: Request):
     return templates.TemplateResponse("settings.html", {
         "request": request,
-        "libraries": orc.list_libraries(),
-        "storage": orc.get_storage_info(),
+        "libraries": await run_in_threadpool (_libraries_with_index_state),
     })
 
 
@@ -415,7 +416,7 @@ async def settings_page(request: Request):
 
 @app.get("/api/libraries")
 async def api_list_libraries():
-    return orc.list_libraries()
+    return await run_in_threadpool (_libraries_with_index_state)
 
 
 @app.post("/api/libraries/upload")
@@ -424,17 +425,25 @@ async def api_upload_libraries(files: List[UploadFile] = File(...)):
     library_dir = Path(os.environ.get("GNPS_LIBRARIES_DIR", orc.LIBRARIES_ROOT))
     library_dir.mkdir(exist_ok=True, parents=True)
 
-    saved = []
+    # Lock every valid filename up front so none can be deleted mid-upload
+    valid = []
     for f in files:
         if not f.filename:
             continue
         safe_name = Path(f.filename).name
         if not safe_name.lower().endswith(".mgf"):
             continue
-        dest = library_dir / safe_name
+        valid.append((f, safe_name))
+    _uploading.update(name for _, name in valid)
 
-        await run_in_threadpool(_copy_upload, f.file, dest)
-        saved.append(safe_name)
+    saved = []
+    try:
+        for f, safe_name in valid:
+            dest = library_dir / safe_name
+            await run_in_threadpool(_copy_upload, f.file, dest)
+            saved.append(safe_name)
+    finally:
+        _uploading.difference_update(name for _, name in valid)
 
     if not saved:
         return {"saved": [], "message": "No valid .mgf library files uploaded."}
@@ -484,7 +493,9 @@ async def get_index_status(task_id: str):
         except (ValueError, AttributeError):
             pass
 
-    return task
+    library_dir = Path(os.environ.get("GNPS_LIBRARIES_DIR", orc.LIBRARIES_ROOT))
+    indexed = sum(1 for n in task.get("files", []) if orc.index_ready(library_dir / n))
+    return {**task, "indexed": indexed}
 
 
 @app.get("/api/libraries/latest-upload-status")
@@ -504,6 +515,8 @@ async def get_latest_upload_status():
 
 @app.delete("/api/libraries/{filename}")
 async def api_delete_library(filename: str):
+    if Path(filename).name in _locked_library_names():
+        raise HTTPException(409, "Library is being uploaded or indexed and cannot be deleted yet")
     ok = orc.delete_library(filename)
     if not ok:
         raise HTTPException(404, "Library not found")
@@ -514,7 +527,7 @@ async def api_delete_library(filename: str):
 
 @app.get("/api/storage")
 async def api_storage():
-    return orc.get_storage_info()
+    return await run_in_threadpool (orc.get_storage_info)
 
 
 # ── Timings API (parsed from run.log) ─────────────────────────────────────────
@@ -582,10 +595,31 @@ async def api_job_timings(job_id: str):
     except Exception:
         return []
 
+# job id -> (run.log mtime, run.log size, parsed timings). Logs are only re-parsed when they change.
+_timings_cache: dict[str, tuple[float, int, list]] = {}
+_timings_lock = threading.Lock()
+
+
+def _cached_job_timings(job_id: str, log_file: Path) -> list:
+    try:
+        st = log_file.stat()
+    except OSError:
+        return []
+    with _timings_lock:
+        hit = _timings_cache.get(job_id)
+        if hit and hit[0] == st.st_mtime and hit[1] == st.st_size:
+            return hit[2]
+    timings = _parse_log_timings(log_file.read_text(errors="replace"))
+    with _timings_lock:
+        _timings_cache[job_id] = (st.st_mtime, st.st_size, timings)
+    return timings
 
 @app.get("/api/timings/aggregate")
 async def api_timings_aggregate(workflow: str = "all"):
     """Aggregate step timings across all completed jobs, optionally filtered by workflow."""
+    return await run_in_threadpool(_aggregate_timings, workflow)
+
+def _aggregate_timings(workflow: str = "all") -> dict:
     from collections import defaultdict
 
     step_data: dict[str, list[float]] = defaultdict(list)
@@ -606,7 +640,7 @@ async def api_timings_aggregate(workflow: str = "all"):
         if not log_file.exists():
             continue
         try:
-            timings = _parse_log_timings(log_file.read_text(errors="replace"))
+            timings = _cached_job_timings(state_file.parent.name, log_file)
         except Exception:
             continue
         if not timings:
@@ -641,6 +675,37 @@ async def api_timings_aggregate(workflow: str = "all"):
         "avg_total_s":     round(sum(job_totals) / len(job_totals), 2) if job_totals else 0,
         "most_failed_step": max(failure_counts, key=failure_counts.get) if failure_counts else None,
     }
+
+
+def _active_index_names() -> set[str]:
+    """Library filenames belonging to queued/building index tasks."""
+    active: set[str] = set()
+    for t in _index_build_tasks.values():
+        if t.get("status") in ("queued", "building"):
+            active.update(t.get("files", []))
+    return active
+
+
+def _locked_library_names() -> set[str]:
+    """Libraries that must not be deleted: mid-upload or mid-index-build."""
+    return set(_uploading) | _active_index_names()
+
+
+def _libraries_with_index_state() -> list:
+    """Libraries plus index_state: 'uploading', 'ready' (valid sidecar), 'building' (in an active task) or 'missing'."""
+    active = _active_index_names()
+    uploading = set(_uploading)
+    libs = orc.list_libraries()
+    for lib in libs:
+        if lib["name"] in uploading:
+            lib["index_state"] = "uploading"
+        elif lib["indexed"]:
+            lib["index_state"] = "ready"
+        elif lib["name"] in active:
+            lib["index_state"] = "building"
+        else:
+            lib["index_state"] = "missing"
+    return libs
 
 
 def _build_indexes_background(library_dir: Path, task_id: str):
@@ -693,6 +758,17 @@ def startup_event():
     interrupted = orc.reconcile_interrupted_jobs()
     if interrupted:
         print(f"Marked {interrupted} interrupted job(s) as failed.")
+
+    # Warm the storage-size and timings caches off the request path so the first
+    # Settings visit after a restart is fast too.
+    def _warm():
+        orc.warm_caches()
+        try:
+            _aggregate_timings("all")
+        except Exception as e:
+            print(f"Warning: timings warm-up failed: {e}")
+
+    threading.Thread(target=_warm, daemon=True).start()
 
     for task_id, task_info in list(_index_build_tasks.items()):
         if task_info.get("status") == "building":

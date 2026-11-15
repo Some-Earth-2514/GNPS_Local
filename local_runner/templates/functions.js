@@ -824,6 +824,9 @@ function switchTab(name) {
   if (name === 'storage') refreshStorageDisplay();
 }
 
+//Filenames of the in-flight upload request: their table rows stay locked against delete
+let _clientUploadingNames = new Set()
+
 async function uploadLibraries() {
   const fileInput     = document.getElementById('lib-file-input');
   const uploadBtn     = document.getElementById('upload-btn');
@@ -863,13 +866,39 @@ async function uploadLibraries() {
 
   let isIndexing = false;
 
-  try {
-    const r = await fetch('/api/libraries/upload', { method: 'POST', body: data });
-    const d = await r.json();
+  // Lock rows for files that are being (over)written by this upload
+  _clientUploadingNames = new Set(files.map(f => f.name));
+  refreshLibraries().catch(() => {});
 
-    if (!r.ok) {
-      throw new Error(d.detail || 'Upload submission failed');
-    }
+  try {
+    // XMLHttpRequest (not fetch) because only XHR reports upload progress.
+    const totalBytes = files.reduce((s, f) => s + f.size, 0);
+    const d = await new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', '/api/libraries/upload');
+      xhr.upload.onprogress = (e) => {
+        if (!e.lengthComputable) return;
+        const pct = Math.min(99, Math.round(e.loaded / e.total * 100));
+        // Estimate how many files have fully gone out (files are sent in order)
+        let acc = 0, done = 0;
+        for (const f of files) { acc += f.size; if (e.loaded >= acc) done++; else break; }
+        if (progressBar) progressBar.style.width = pct + '%';
+        if (progressPct) progressPct.textContent = pct + '%';
+        if (progressLbl) progressLbl.textContent =
+          `Uploading ${Math.min(done + 1, files.length)}/${files.length} · ${formatBytes(e.loaded)} of ${formatBytes(totalBytes)}`;
+      };
+      xhr.upload.onload = () => {
+        if (progressLbl) progressLbl.textContent = 'Saving on server…';
+      };
+      xhr.onload = () => {
+        let body = {};
+        try { body = JSON.parse(xhr.responseText); } catch (_) {}
+        if (xhr.status >= 200 && xhr.status < 300) resolve(body);
+        else reject(new Error(body.detail || 'Upload submission failed'));
+      };
+      xhr.onerror = () => reject(new Error('Network error during upload'));
+      xhr.send(data);
+    });
 
     if (progressBar) progressBar.style.width = '100%';
     if (progressPct) progressPct.textContent = '100%';
@@ -886,66 +915,7 @@ async function uploadLibraries() {
       }
         if (progressWrap) progressWrap.style.display = 'none';
 
-      const taskId = d.task_id;
-      console.log('[Upload] Got taskId:', taskId, 'Saved to sessionStorage');
-      sessionStorage.setItem('gnps-current-upload-task', taskId);  // Save for global notification
-
-      const checkStatus = async () => {
-        try {
-          console.log('[Upload-checkStatus] Polling task:', taskId);
-          const sr = await fetch(`/api/libraries/index-status/${taskId}`);
-          if (!sr.ok) return setTimeout(checkStatus, 2000);
-          const sd = await sr.json();
-
-          if (sd.status === "queued" || sd.status === "building") {
-            if (indexMessage) {
-              indexMessage.style.color = 'var(--warning)';
-              indexMessage.innerHTML = sd.status === "building"
-                ? '<span class="indexing-pulse"></span> Building database indexes... (this may take a few minutes)'
-                : '<span class="indexing-pulse"></span> Task queued in thread worker pool...';
-            }
-            setTimeout(checkStatus, 2000);
-          } else if (sd.status === "done") {
-            console.log('[Upload] Indexing complete, calling showGlobalNotification');
-            if (indexMessage) {
-              indexMessage.innerHTML = "✓ Indexes built successfully!";
-              indexMessage.style.color = "var(--success)";
-            }
-            showGlobalNotification(
-              'Libraries Indexed',
-              `Successfully built indexes for ${sd.files ? sd.files.length : '?'} file(s)`,
-              'success',
-              7000
-            );
-            setTimeout(() => {
-              if (indexProgress) indexProgress.style.display = 'none';
-              if (progressWrap) progressWrap.style.display = 'none';
-            }, 4000);
-            sessionStorage.removeItem('gnps-current-upload-task');
-            await refreshLibraries();
-          } else if (sd.status === "error" || sd.status === "not_found") {
-            if (indexMessage) {
-              indexMessage.textContent = `Indexing failed: ${sd.error || 'Task context lost.'}`;
-              indexMessage.style.color = "var(--danger)";
-            }
-            showGlobalNotification(
-              'Indexing Failed',
-              sd.error || 'Unknown error during indexing',
-              'error',
-              0
-            );
-            setTimeout(() => {
-              if (progressWrap) progressWrap.style.display = 'none';
-            }, 6000);
-            sessionStorage.removeItem('gnps-current-upload-task');
-          }
-        } catch (pollErr) {
-          console.error("Polling error:", pollErr);
-          setTimeout(checkStatus, 2000);
-        }
-      };
-
-      setTimeout(checkStatus, 1000);
+      watchIndexTask(d.task_id, true);
     }
 
   } catch (err) {
@@ -972,12 +942,97 @@ async function uploadLibraries() {
     }
     fileInput.value = '';
     
+    _clientUploadingNames = new Set();
     await refreshLibraries();
   }
 }
 
+/* — Library index build progress ──────────────────────────────────────── */
+let _indexWatchTimer = null;
+
+function _setIndexProgress(pct, label) {
+  const wrap   = document.getElementById('index-progress');
+  const bar    = document.getElementById('index-progress-bar');
+  const pctEl  = document.getElementById('index-progress-pct');
+  const lbl    = document.getElementById('index-progress-label');
+  if (wrap)  wrap.style.display = 'block';
+  if (bar)   bar.style.width    = pct + '%';
+  if (pctEl) pctEl.textContent  = pct + '%';
+  if (lbl && label) lbl.textContent = label;
+}
+
+function _indexBadgeHtml(state) {
+  if (state === 'uploading') return '<span class="idx-badge building"><span class="indexing-pulse"></span>Uploading…</span>';
+  if (state === 'ready')    return '<span class="idx-badge ready">✓ Indexed</span>';
+  if (state === 'building') return '<span class="idx-badge building"><span class="indexing-pulse"></span>Building…</span>';
+  return '<span class="idx-badge missing">Not indexed</span>';
+}
+
+/* Poll a background index task: drives the progress bar and refreshes per-library badges.
+   notify: show a global toast on completion (false when resuming after navigation). */
+function watchIndexTask(taskId, notify = false) {
+  sessionStorage.setItem('gnps-current-upload-task', taskId);
+  if (_indexWatchTimer) clearTimeout(_indexWatchTimer);
+  const indexProgress = document.getElementById('index-progress');
+  const indexMessage  = document.getElementById('index-message');
+  let lastIndexed = -1;
+
+  const check = async () => {
+    try {
+      const sr = await fetch(`/api/libraries/index-status/${taskId}`);
+      if (!sr.ok) { _indexWatchTimer = setTimeout(check, 2000); return; }
+      const sd      = await sr.json();
+      const total   = sd.files ? sd.files.length : 0;
+      const indexed = sd.indexed || 0;
+      const pct     = total ? Math.round(indexed / total * 100) : 0;
+
+      if (sd.status === 'queued' || sd.status === 'building') {
+        if (indexMessage) {
+          indexMessage.style.color = 'var(--warning)';
+          indexMessage.innerHTML = sd.status === 'building'
+            ? '<span class="indexing-pulse"></span> Building database indexes... (this may take a few minutes)'
+            : '<span class="indexing-pulse"></span> Task queued in thread worker pool...';
+        }
+        _setIndexProgress(pct, sd.status === 'building' ? `Building indexes... ${indexed}/${total}` : 'Queued...');
+        if (indexed !== lastIndexed) {
+          lastIndexed = indexed;
+          await refreshLibraries();
+        }
+        _indexWatchTimer = setTimeout(check, 2000);
+      } else if (sd.status === 'done') {
+        _setIndexProgress(100, `Indexes built ${total}/${total}`);
+        if (indexMessage) {
+          indexMessage.innerHTML = '✓ Indexes built successfully!';
+          indexMessage.style.color = 'var(--success)';
+        }
+        if (notify) {
+          showGlobalNotification('Libraries Indexed', `Successfully built indexes for ${total} file(s)`, 'success', 7000);
+        }
+        setTimeout(() => { if (indexProgress) indexProgress.style.display = 'none'; }, 4000);
+        sessionStorage.removeItem('gnps-current-upload-task');
+        await refreshLibraries();
+      } else {
+        if (indexMessage) {
+          indexMessage.textContent = `Indexing failed: ${sd.error || 'Task context lost.'}`;
+          indexMessage.style.color = 'var(--danger)';
+        }
+        if (notify) {
+          showGlobalNotification('Indexing Failed', sd.error || 'Unknown error during indexing', 'error', 0);
+        }
+        setTimeout(() => { if (indexProgress) indexProgress.style.display = 'none'; }, 6000);
+        sessionStorage.removeItem('gnps-current-upload-task');
+        await refreshLibraries();
+      }
+    } catch (err) {
+      console.error('Index polling error:', err);
+      _indexWatchTimer = setTimeout(check, 2000);
+    }
+  };
+  _indexWatchTimer = setTimeout(check, 500);
+}
+
 function onLibCheckChange() {
-  const all     = document.querySelectorAll('.lib-row-check');
+  const all     = document.querySelectorAll('.lib-row-check:not(:disabled)'); // locked rows can't be selected
   const checked = document.querySelectorAll('.lib-row-check:checked');
   const bar     = document.getElementById('libs-selection-bar');
   const cnt     = document.getElementById('libs-sel-count');
@@ -991,7 +1046,7 @@ function onLibCheckChange() {
 }
 
 function toggleSelectAll(cb) {
-  document.querySelectorAll('.lib-row-check').forEach(c => { c.checked = cb.checked; });
+  document.querySelectorAll('.lib-row-check:not(:disabled)').forEach(c => { c.checked = cb.checked; });
   onLibCheckChange();
 }
 
@@ -1016,7 +1071,7 @@ async function deleteSelectedLibraries() {
 
 document.addEventListener('click', e => {
     const btn = e.target.closest('.lib-delete-btn');
-    if (btn) deleteLibrary(btn.closest('tr').dataset.name);
+    if (btn && !btn.disabled) deleteLibrary(btn.closest('tr').dataset.name);
 });
 
 async function deleteLibrary(filename) {
@@ -1024,15 +1079,21 @@ async function deleteLibrary(filename) {
   try {
     const r = await fetch(`/api/libraries/${encodeURIComponent(filename)}`, { method: 'DELETE' });
     if (r.ok) await refreshLibraries();
-    else alert('Delete failed.');
+    else if (r.status === 409) {
+      const d = await r.json().catch(() => ({}));
+      alert(d.detail || 'Library is being uploaded or indexed.');
+      await refreshLibraries();
+    } else alert('Delete failed.');
   } catch (e) { alert('Network error: ' + e.message); }
 }
 
 async function deleteAllLibraries() {
   const rows = document.querySelectorAll('#libs-tbody tr');
   if (!rows.length) return;
-  if (!confirm('Are you sure? This will delete all libraries causing library search to fail.')) return;
-  const names = Array.from(rows).map(r => r.dataset.name).filter(Boolean);
+  const lockedCount = document.querySelectorAll('#libs-tbody tr[data-locked]').length;
+  const skipNote = lockedCount ? ` ${lockedCount} library(ies) being uploaded or indexed will be skipped.` : '';
+  if (!confirm('Are you sure? This will delete all libraries causing library search to fail.' + skipNote)) return;
+  const names = Array.from(rows).filter(r => !r.dataset.locked).map(r => r.dataset.name).filter(Boolean);
   for (const name of names) {
     try { await fetch(`/api/libraries/${encodeURIComponent(name)}`, { method: 'DELETE' }); } catch (e) {}
   }
@@ -1066,14 +1127,14 @@ function filterLibraries() {
 
 async function refreshStorageDisplay() {
   try {
-    const [rs, rl]  = await Promise.all([fetch('/api/storage'), fetch('/api/libraries')]);
-    const [d, libs] = await Promise.all([rs.json(), rl.json()]);
-    const libBytes   = libs.reduce((s, l) => s + (l.size_bytes || 0), 0);
+    const d  = await (await fetch('/api/storage')).json();
+    const libBytes   = d.libraries_bytes || 0;
+    const libCount   = d.library_count || 0;
     const totalBytes = (d.total_bytes || 0) + libBytes;
     const set = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
     set('storage-job-count',  `${d.job_count} ${d.job_count === 1 ? 'job' : 'jobs'}`);
     set('storage-jobs-size',  formatBytes(d.total_bytes || 0));
-    set('storage-lib-count',  `${libs.length} ${libs.length === 1 ? 'library' : 'libraries'}`);
+    set('storage-lib-count',  `${libCount} ${libCount === 1 ? 'library' : 'libraries'}`);
     set('storage-libs-size',  formatBytes(libBytes));
     set('storage-total-size', formatBytes(totalBytes));
   } catch (e) {}
@@ -1098,17 +1159,22 @@ async function refreshLibraries() {
   let html = `<table id="libs-table"><thead><tr>
     <th class="lib-col-check"><input type="checkbox" class="lib-checkbox" id="lib-select-all" onchange="toggleSelectAll(this)"></th>
     <th>Filename</th>
+    <th class="lib-col-index">Index</th>
     <th class="lib-col-size">Size</th>
     <th class="lib-col-action"></th>
   </tr></thead><tbody id="libs-tbody">`;
 
   libs.forEach(lib => {
-    html += `<tr data-name="${escapeHtml(lib.name)}" data-size="${lib.size_bytes}">
-      <td class="lib-col-check"><input type="checkbox" class="lib-checkbox lib-row-check" onchange="onLibCheckChange()"></td>
+    // Locked while uploading / building an index: deleting now would pull the file from under the build
+    const locked = ['uploading', 'building'].includes(lib.index_state) || _clientUploadingNames.has(lib.name);
+    const lockAttrs = locked ? ' disabled title="Can\'t delete while uploading or indexing"' : '';
+    html += `<tr data-name="${escapeHtml(lib.name)}" data-size="${lib.size_bytes}"${locked ? ' data-locked="1"' : ''}>
+      <td class="lib-col-check"><input type="checkbox" class="lib-checkbox lib-row-check" onchange="onLibCheckChange()"${lockAttrs}></td>
       <td class="mono lib-name-cell">${escapeHtml(lib.name)}</td>
+      <td class="lib-col-index">${_indexBadgeHtml(lib.index_state)}</td>
       <td class="muted lib-size-cell" data-bytes="${lib.size_bytes}">${formatBytes(lib.size_bytes)}</td>
-      <td class="lib-col-action">
-        <button class="btn btn-ghost btn-danger-ghost btn-sm lib-delete-btn">Delete</button>
+      <td class="lib-col-action"${locked ? ' title="Can\'t delete while uploading or indexing"' : ''}>
+        <button class="btn btn-ghost btn-danger-ghost btn-sm lib-delete-btn"${lockAttrs}>Delete</button>
       </td>
     </tr>`;
   });
@@ -1119,13 +1185,18 @@ async function refreshLibraries() {
   refreshStorageDisplay();
 }
 
+window._aggCache = {}; 
+
 async function loadAggregate() {
   const wf = document.getElementById('agg-workflow-filter').value;
-  let data;
-  try {
-    const r = await fetch(`/api/timings/aggregate?workflow=${wf}`);
-    data = await r.json();
-  } catch (e) { return; }
+  let data = window._aggCache[wf];
+  if (!data) {
+    try {
+      const r = await fetch(`/api/timings/aggregate?workflow=${wf}`);
+      data = await r.json();
+    } catch (e) { return; }
+    window._aggCache[wf] = data;
+  }
   window._lastAggData = data;
   renderAggregate(data);
 }
@@ -1195,6 +1266,19 @@ document.addEventListener('DOMContentLoaded', function () {
   }
 
   refreshStorageDisplay();
+
+  // Prefetch the "all" aggregate when the browser is idle so the Performance tab opens instantly.
+  // Only fills the cache (switchTab -> loadAggregate renders from it); never delays first paint.
+  const _prefetchAgg = () => {
+    if (window._aggCache.all) return;
+    fetch('/api/timings/aggregate?workflow=all')
+      .then(r => r.json()).then(d => { window._aggCache.all = d; }).catch(() => {});
+  };
+  if ('requestIdleCallback' in window) requestIdleCallback(_prefetchAgg, { timeout: 2000 });
+  else setTimeout(_prefetchAgg, 1000);
+
+  const pendingIndexTask = sessionStorage.getItem('gnps-current-upload-task');
+  if (pendingIndexTask) watchIndexTask(pendingIndexTask, false);
 
   const hash = window.location.hash.replace('#', '');
   if (['storage', 'libraries', 'performance', 'about'].includes(hash)) switchTab(hash);

@@ -1270,3 +1270,23 @@ pre.log {
     opacity: 1;
   }
 }
+
+/* — Library index column + build progress ──────────────────────────────── */
+.index-progress-bar-wrap { margin-top: 8px; margin-bottom: 0; }
+.lib-col-index { width: 120px; text-align: center; }
+.idx-badge {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: 10px; text-transform: uppercase; letter-spacing: 0.5px;
+  padding: 2px 8px; border-radius: 10px; border: 1px solid; white-space: nowrap;
+}
+.idx-badge.ready    { color: var(--success); border-color: var(--success); }
+.idx-badge.building { color: var(--warning); border-color: var(--warning); }
+.idx-badge.missing  { color: var(--muted);   border-color: var(--border); }
+.idx-badge .indexing-pulse {
+  display: inline-block; width: 6px; height: 6px; border-radius: 50%;
+  background: var(--warning); animation: indexBreathe 1.5s infinite ease-in-out;
+}
+/* Locked library rows (uploading / building): greyed-out, unclickable delete + checkbox */
+.lib-delete-btn:disabled, .lib-row-check:disabled {
+  opacity: 0.4; cursor: not-allowed;
+}

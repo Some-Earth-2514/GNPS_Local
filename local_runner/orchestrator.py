@@ -307,21 +307,97 @@ def _run_job(job: Job):
         job.mark_failed(str(e))
         job.log(f"FATAL: {traceback.format_exc()}")
 
-def get_storage_info() -> dict:
-    """Return job storage path and disk usage for the UI."""
-    def _dir_size(p):
-        return sum(f.stat().st_size for f in p.rglob("*") if f.is_file())
+def _dir_size(path: Path) -> int:
+    """Recursive size in bytes via os.scandir (far fewer syscalls than rglob + stat on bind mounts)."""
+    total = 0
+    stack = [str(path)]
+    while stack:
+        try:
+            with os.scandir(stack.pop()) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue  # vanished mid-walk
+        except OSError:
+            continue
+    return total
 
-    total_bytes = _dir_size(JOBS_ROOT) if JOBS_ROOT.exists() else 0
-    job_count = len([d for d in JOBS_ROOT.iterdir() if d.is_dir()]) if JOBS_ROOT.exists() else 0
+
+# job id -> (state.json mtime, bytes). Only finished jobs are cached; a restart rewrites
+# state.json, which changes its mtime and invalidates the entry.
+_job_size_cache: dict[str, tuple[float, int]] = {}
+_job_size_lock = threading.Lock()
+_FINISHED = (JobStatus.DONE.value, JobStatus.FAILED.value, JobStatus.CANCELED.value)
+
+def _job_size(job_dir: Path) -> int:
+    state_file = job_dir / "state.json"
+    try:
+        mtime = state_file.stat().st_mtime
+        status = json.loads(state_file.read_text()).get("status")
+    except Exception:
+        return _dir_size(job_dir)  # no readable state: don't cache
+    if status in _FINISHED:
+        with _job_size_lock:
+            cached = _job_size_cache.get(job_dir.name)
+        if cached and cached[0] == mtime:
+            return cached[1]
+        size = _dir_size(job_dir)
+        with _job_size_lock:
+            _job_size_cache[job_dir.name] = (mtime, size)
+        return size
+    return _dir_size(job_dir)  # queued/running: size is still changing
+    
+def get_storage_info() -> dict:
+    """Return job + library storage usage for the UI (one call, finished jobs served from cache)."""
+    job_dirs = [d for d in JOBS_ROOT.iterdir() if d.is_dir()] if JOBS_ROOT.exists() else []
+    total_bytes = sum(_job_size(d) for d in job_dirs)
+
+    with _job_size_lock:  # forget jobs whose directory is gone
+        live = {d.name for d in job_dirs}
+        for stale in set(_job_size_cache) - live:
+            del _job_size_cache[stale]
+
+    lib_count, lib_bytes = 0, 0
+    if LIBRARIES_ROOT.exists():
+        with os.scandir(LIBRARIES_ROOT) as it:
+            for entry in it:
+                if entry.name.endswith(".mgf") and entry.is_file():  # same match as list_libraries()'s glob
+                    try:
+                        lib_bytes += entry.stat().st_size
+                        lib_count += 1
+                    except OSError:
+                        continue
 
     return {
         "jobs_dir": str(JOBS_ROOT),
         "libraries_dir": str(LIBRARIES_ROOT),
-        "job_count": job_count,
+        "job_count": len(job_dirs),
         "total_bytes": total_bytes,
         "total_mb": round(total_bytes / (1024 * 1024), 1),
+        "library_count": lib_count,
+        "libraries_bytes": lib_bytes,
     }
+
+def warm_caches() -> None:
+    """Pre-compute job sizes so the first Settings visit after startup is fast."""
+    try:
+        get_storage_info()
+    except Exception as e:
+        print(f"Warning: cache warm-up failed: {e}")
+    
+def index_ready(mgf: Path) -> bool:
+    """True if the sidecar index exists and is newer than the MGF
+    (same validity rule as workflows/getGNPS_library_annotations_local.py)."""
+    sidecar = mgf.parent / (mgf.name + ".idx")
+    try:
+        return sidecar.exists() and sidecar.stat().st_mtime >= mgf.stat().st_mtime
+    except FileNotFoundError: # MGF or sidecar deleted between the check and the stat
+        return False
+
 
 def list_libraries() -> list:
     """Return all .mgf files in LIBRARIES_ROOT."""
@@ -329,10 +405,15 @@ def list_libraries() -> list:
         return []
     libs = []
     for f in sorted(LIBRARIES_ROOT.glob("*.mgf")):
+        try:
+            size = f.stat().st_size
+        except FileNotFoundError: # deleted between glob and stat
+            continue
         libs.append({
             "name": f.name,
-            "size_bytes": f.stat().st_size,
-            "size_mb": round(f.stat().st_size / (1024 * 1024), 1),
+            "size_bytes": size,
+            "size_mb": round(size / (1024 * 1024), 1),
+            "indexed": index_ready(f),
         })
     return libs
 

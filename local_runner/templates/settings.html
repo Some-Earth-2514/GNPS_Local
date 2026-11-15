@@ -27,8 +27,8 @@
       <tbody>
         <tr>
           <td class="muted" style="font-size:11px; text-transform:uppercase; letter-spacing:0.6px;">Jobs</td>
-          <td style="text-align:right; font-weight:600;" id="storage-job-count">{{ storage.job_count }} jobs</td>
-          <td style="text-align:right; font-weight:600;" id="storage-jobs-size">{{ storage.total_mb }} MB</td>
+          <td style="text-align:right; font-weight:600;" id="storage-job-count">...</td>
+          <td style="text-align:right; font-weight:600;" id="storage-jobs-size">...</td>
         </tr>
         <tr>
           <td class="muted" style="font-size:11px; text-transform:uppercase; letter-spacing:0.6px;">Libraries</td>
@@ -78,6 +78,15 @@
       <div id="index-message">
         <span class="indexing-pulse"></span> Queued background indexing tasks...
       </div>
+      <div class="upload-progress-wrap index-progress-bar-wrap">
+        <div class="upload-progress-labels">
+            <span id="index-progress-label">Building indexes…</span>
+            <span id="index-progress-pct">0%</span>
+          </div>
+          <div class="upload-progress-track">
+            <div id="index-progress-bar" class="upload-progress-fill"></div>
+          </div>
+        </div>
     </div>
 
     <div class="lib-toolbar">
@@ -112,17 +121,25 @@
               <input type="checkbox" class="lib-checkbox" id="lib-select-all" onchange="toggleSelectAll(this)">
             </th>
             <th>Filename</th>
+            <th class= "lib-col-index">Index</th>
             <th style="width:90px; text-align:right;">Size</th>
             <th style="width:70px;"></th>
           </tr>
         </thead>
         <tbody id="libs-tbody">
           {% for lib in libraries %}
-          <tr data-name="{{ lib.name }}" data-size="{{ lib.size_bytes }}">
+          {%- set locked = lib.index_state in  ('uploading', 'building') %}
+          <tr data-name="{{ lib.name }}" data-size="{{ lib.size_bytes }}"{% if locked %} data-locked="1"{% endif %}>
             <td style="padding-right:4px;">
-              <input type="checkbox" class="lib-checkbox lib-row-check" onchange="onLibCheckChange()">
+              <input type="checkbox" class="lib-checkbox lib-row-check" onchange="onLibCheckChange()"{% if locked %} disabled title="Can't delete while uploading or indexing"{% endif %}>
             </td>
             <td class="mono" style="font-size:11px;">{{ lib.name }}</td>
+            <td class="lib-col-index">
+              {%- if lib.index_state == 'uploading' %}<span class="idx-badge building"><span class="indexing-pulse"></span>Uploading…</span>
+              {%- elif lib.index_state == 'ready' %}<span class="idx-badge ready">✓ Indexed</span>
+              {%- elif lib.index_state == 'building' %}<span class="idx-badge building"><span class="indexing-pulse"></span>Building…</span>
+              {%- else %}<span class="idx-badge missing">Not indexed</span>{% endif -%}
+            </td>
             <td class="muted" style="text-align:right; font-size:11px;" data-bytes="{{ lib.size_bytes }}">
               {%- set b = lib.size_bytes -%}
               {%- if b >= 1e12 %}{{ (b/1e12)|round(1) }} TB
@@ -130,8 +147,8 @@
               {%- elif b >= 1e6 %}{{ (b/1e6)|round(1) }} MB
               {%- else %}{{ (b/1e3)|round(1) }} KB{% endif -%}
             </td>
-            <td style="text-align:right;">
-              <button class="btn btn-ghost lib-delete-btn" style="padding:3px 9px; font-size:11px; color:var(--danger); border-color:var(--danger);">Delete</button>
+            <td style="text-align:right;"{% if locked %} title="Can't delete while uploading or indexing"{% endif %}>
+              <button class="btn btn-ghost lib-delete-btn" style="padding:3px 9px; font-size:11px; color:var(--danger); border-color:var(--danger);"{% if locked %} disabled title="Can't delete while uploading or indexing"{% endif %}>Delete</button>
             </td>
           </tr>
           {% endfor %}
