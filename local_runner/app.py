@@ -5,6 +5,7 @@ Replaces the ProteoSAFe web frontend for single-user local use.
 
 import json
 import os
+import re
 import sys
 import uuid
 import asyncio
@@ -69,10 +70,13 @@ async def jobs_page(request: Request):
 
 
 @app.get("/submit/{workflow}", response_class=HTMLResponse)
-async def submit_page(request: Request, workflow: str):
+async def submit_page(request: Request, workflow: str, clone_from:Optional[str] = None):
     if workflow not in ("molecular_networking", "fbmn", "mshub_gc", "mcn"):
         raise HTTPException(404, "Unknown workflow")
-    return templates.TemplateResponse(f"submit_{workflow}.html", {"request": request})
+    return templates.TemplateResponse(f"submit_{workflow}.html", {
+        "request": request,
+        "prefill": _build_prefill(workflow, clone_from),
+    })
 
 
 @app.get("/job/{job_id}", response_class=HTMLResponse)
@@ -196,6 +200,18 @@ async def cancel_job(job_id: str):
     job.kill_job(reason="Killed by user")
     return {"status": "canceled", "job_id": job_id}
 
+@app.delete("/api/job/{job_id}")
+async def delete_job(job_id: str):
+    """Permanently remove a finished job (inputs, outputs, log). Active jobs must be cancelled first."""
+    job = orc.get_job(job_id)
+    if not job:
+        raise HTTPException(404, "Job not found")
+    if job.status in [orc.JobStatus.RUNNING, orc.JobStatus.QUEUED]:
+        raise HTTPException(400, "Cancel the job before deleting it.")
+    if not await run_in_threadpool(orc.remove_job, job_id):
+        raise HTTPException(500, "Failed to delete the job folder.")
+    return {"status": "deleted", "job_id": job_id}
+
 @app.post("/api/job/{job_id}/restart")
 async def restart_job(job_id: str):
     job = orc.get_job(job_id)
@@ -225,11 +241,141 @@ async def restart_job(job_id: str):
 
     return {"status": "restarted", "job_id": job_id}
 
+_JOB_ID_RE = re.compile(r"^[0-9a-f]{8}$")
+INPUTS_MANIFEST = "inputs.json"
+
+# Upload fields that must end up with at least one file (uploaded or kept from a clone)
+_REQUIRED_INPUTS = {
+    "molecular_networking": {"input_spectra": "Input spectra are required."},
+    "fbmn": {
+        "input_spectra": "Input spectra (MGF) are required.",
+        "quantification_table": "A quantification table is required.",
+    },
+    "mshub_gc": {"input_spectra": "Input spectra are required."},
+    "mcn": {"input_spectra": "An input GraphML file is required."},
+}
+
+# Fallback for jobs created before inputs.json existed: fixed names the submit endpoints save under  # [truncated]
+_FIXED_INPUT_NAMES = {
+    "molecular_networking": {
+        "groupmapping.csv": "groupmapping",
+        "attributemapping.csv": "attributemapping",
+        "metadata.tsv": "metadatafile",
+    },
+    "fbmn": {"metadata.tsv": "metadata_table"},
+}
+_SPECTRA_EXTS = {".mgf", ".mzml", ".mzxml", ".cdf", ".netcdf"}
+
+
+def _write_inputs_manifest(job, manifest: dict):
+    (job.job_dir / INPUTS_MANIFEST).write_text(json.dumps(manifest, indent=2))
+
+
+def _guess_inputs(workflow: str, input_dir: Path) -> dict:
+    """Best-effort field mapping for older jobs with no inputs.json.
+    Ambiguous case: an uploaded library .mgf is indistinguishable from spectra and is
+    treated as spectra."""
+    manifest: dict[str, list[str]] = {}
+    if not input_dir.exists():
+        return manifest
+    fixed = _FIXED_INPUT_NAMES.get(workflow, {})
+    for f in sorted(input_dir.iterdir()):
+        if not f.is_file():
+            continue
+        ext = f.suffix.lower()
+        if f.name in fixed:
+            field = fixed[f.name]
+        elif workflow == "mcn" and ext == ".graphml":
+            field = "input_spectra"
+        elif ext in _SPECTRA_EXTS:
+            field = "input_spectra"
+        elif workflow == "fbmn" and ext in (".csv", ".txt", ".tsv"):
+            field = "quantification_table"
+        else:
+            continue
+        manifest.setdefault(field, []).append(f.name)
+    return manifest
+
+
+def _read_inputs_manifest(job) -> dict:
+    """{form field: [file names in job.input_dir]}, from inputs.json or the fallback guess."""
+    path = job.job_dir / INPUTS_MANIFEST
+    if path.exists():
+        try:
+            data = json.loads(path.read_text())
+            if isinstance(data, dict):
+                return {str(k): [str(n) for n in v] for k, v in data.items() if isinstance(v, list)}
+        except (OSError, ValueError):
+            pass
+    return _guess_inputs(job.workflow, job.input_dir)
+
+
+def _load_clone_source(workflow: str, clone_from: Optional[str]):
+    """Return the source job if clone_from is a well-formed id of an existing job of this workflow."""
+    if not clone_from or not _JOB_ID_RE.match(clone_from):
+        return None
+    src = orc.get_job(clone_from)
+    if not src or src.workflow != workflow:
+        return None
+    return src
+
+
+def _build_prefill(workflow: str, clone_from: Optional[str]) -> Optional[dict]:
+    """Data the submit form uses to pre-populate parameters and show kept input files."""
+    src = _load_clone_source(workflow, clone_from)
+    if not src:
+        return None
+    params = {k: str(v) for k, v in (src.params or {}).items() if isinstance(v, (str, int, float))}
+    name = params.get("JOB_NAME", "").strip()
+    params["JOB_NAME"] = f"{name} (clone)" if name else ""
+
+    inputs = []
+    for field, names in _read_inputs_manifest(src).items():
+        for n in names:
+            f = src.input_dir / Path(n).name
+            if f.is_file():
+                inputs.append({"field": field, "name": f.name, "size": f.stat().st_size})
+    return {"source_id": src.id, "source_name": name, "params": params, "inputs": inputs}
+
+
+def _apply_clone(job, manifest: dict, clone_from: str, keep_fields: List[str]):
+    """Copy kept input fields from the source job into the new job (runs in a threadpool).
+    A field the user uploaded new files for is replaced, never merged."""
+    src = _load_clone_source(job.workflow, clone_from)
+    if not src:
+        return
+    src_manifest = _read_inputs_manifest(src)
+    for field in set(keep_fields):
+        if manifest.get(field):
+            continue
+        copied = []
+        for name in src_manifest.get(field, []):
+            safe = Path(name).name
+            source_file = src.input_dir / safe
+            if source_file.is_file():
+                shutil.copy2(source_file, job.input_dir / safe)
+                copied.append(safe)
+        if copied:
+            manifest[field] = copied
+
+
+async def _finalize_submission(job, manifest: dict, clone_from: str, keep_fields: List[str]):
+    """Merge kept clone inputs, record the manifest, validate required inputs, start the job."""
+    manifest = {k: v for k, v in manifest.items() if v}
+    if clone_from:
+        await run_in_threadpool(_apply_clone, job, manifest, clone_from, keep_fields)
+    for field, message in _REQUIRED_INPUTS.get(job.workflow, {}).items():
+        if not manifest.get(field):
+            orc.remove_job(job.id)
+            raise HTTPException(400, message)
+    _write_inputs_manifest(job, manifest)
+    orc.start_job(job)
+
 # ── Submit endpoints ───────────────────────────────────────────────────────────
 
 @app.post("/api/submit/molecular_networking")
 async def submit_molecular_networking(
-    input_spectra: List[UploadFile] = File(...),
+    input_spectra: Optional[List[UploadFile]] = File(default=None),
     JOB_NAME: str = Form(""),
     TOLERANCE: float = Form(0.02),
     MIN_MATCHED_PEAKS: int = Form(6),
@@ -246,6 +392,8 @@ async def submit_molecular_networking(
     groupmapping: Optional[UploadFile] = File(default=None),
     attributemapping: Optional[UploadFile] = File(default=None),
     metadatafile: Optional[UploadFile] = File(default=None),
+    CLONE_FROM: str = Form(""),
+    CLONE_KEEP: List[str] = Form([]),
 ):
     params = {
         "JOB_NAME": JOB_NAME,
@@ -262,23 +410,21 @@ async def submit_molecular_networking(
         "MAXIMUM_NUMBER_OF_RESULTS": str(MAXIMUM_NUMBER_OF_RESULTS),
     }
     job = orc.create_job("molecular_networking", params)
-    await _save_uploads(job, input_spectra, subfolder=None)
-    if library and library.filename:
-        await _save_single_upload(job, library, library.filename)
-    if groupmapping and groupmapping.filename:
-        await _save_single_upload(job, groupmapping, "groupmapping.csv")
-    if attributemapping and attributemapping.filename:
-        await _save_single_upload(job, attributemapping, "attributemapping.csv")
-    if metadatafile and metadatafile.filename:
-        await _save_single_upload(job, metadatafile, "metadata.tsv")
-    orc.start_job(job)
+    manifest = {
+        "input_spectra": await _save_uploads(job, input_spectra or [], subfolder=None),
+        "library": await _save_single_upload(job, library, library.filename if library else ""),
+        "groupmapping": await _save_single_upload(job, groupmapping, "groupmapping.csv"),
+        "attributemapping": await _save_single_upload(job, attributemapping, "attributemapping.csv"),
+        "metadatafile": await _save_single_upload(job, metadatafile, "metadata.tsv"),
+    }
+    await _finalize_submission(job, manifest, CLONE_FROM, CLONE_KEEP)
     return {"job_id": job.id, "status": job.status}
 
 
 @app.post("/api/submit/fbmn")
 async def submit_fbmn(
-    input_spectra: List[UploadFile] = File(...),
-    quantification_table: UploadFile = File(...),
+    input_spectra: Optional[List[UploadFile]] = File(default=None),
+    quantification_table: Optional[UploadFile] = File(default=None),
     QUANT_TABLE_SOURCE: str = Form("mzmine2"),
     TOLERANCE_ION: float = Form(0.02),
     TOLERANCE_PM: float = Form(0.02),
@@ -304,6 +450,8 @@ async def submit_fbmn(
     MCN_C: float = Form(0.75),
     library: Optional[UploadFile] = File(default=None),
     metadata_table: Optional[UploadFile] = File(default=None),
+    CLONE_FROM: str = Form(""),
+    CLONE_KEEP: List[str] = Form([]),
 ):
     params = {
         "JOB_NAME": JOB_NAME,
@@ -331,27 +479,29 @@ async def submit_fbmn(
         "MCN_C": str(MCN_C),
     }
     job = orc.create_job("fbmn", params)
-    await _save_uploads(job, input_spectra, subfolder=None)
-    if quantification_table and quantification_table.filename:
-        await _save_single_upload(job, quantification_table, quantification_table.filename)
-    if library and library.filename:
-        await _save_single_upload(job, library, library.filename)
-    if metadata_table and metadata_table.filename:
-        await _save_single_upload(job, metadata_table, "metadata.tsv")
-    orc.start_job(job)
+    manifest = {
+        "input_spectra": await _save_uploads(job, input_spectra or [], subfolder=None),
+        "quantification_table": await _save_single_upload(
+            job, quantification_table, quantification_table.filename if quantification_table else ""),
+        "library": await _save_single_upload(job, library, library.filename if library else ""),
+        "metadata_table": await _save_single_upload(job, metadata_table, "metadata.tsv"),
+    }
+    await _finalize_submission(job, manifest, CLONE_FROM, CLONE_KEEP)
     return {"job_id": job.id, "status": job.status}
 
 
 @app.post("/api/submit/mshub_gc")
 async def submit_mshub_gc(
     JOB_NAME: str = Form(""),
-    input_spectra: List[UploadFile] = File(...),
+    input_spectra: Optional[List[UploadFile]] = File(default=None),
     FILTER_WINDOW: float = Form(0.5),
     MAX_SHIFT_SECONDS: float = Form(5.0),
     NUM_PEAKS: int = Form(5),
     NOISE_THRESHOLD: float = Form(0.0),
     COSINE_THRESHOLD: float = Form(0.8),
     CLUSTER_MIN_SIZE: int = Form(1),
+    CLONE_FROM: str = Form(""),
+    CLONE_KEEP: List[str] = Form([]),
 ):
     params = {
         "JOB_NAME": JOB_NAME,
@@ -363,16 +513,18 @@ async def submit_mshub_gc(
         "CLUSTER_MIN_SIZE": str(CLUSTER_MIN_SIZE),
     }
     job = orc.create_job("mshub_gc", params)
-    await _save_uploads(job, input_spectra, subfolder=None)
-    orc.start_job(job)
+    manifest = {"input_spectra": await _save_uploads(job, input_spectra or [], subfolder=None)}
+    await _finalize_submission(job, manifest, CLONE_FROM, CLONE_KEEP)
     return {"job_id": job.id, "status": job.status}
 
 @app.post("/api/submit/mcn")
 async def submit_mcn(
     JOB_NAME: str = Form(""),
-    input_spectra: List[UploadFile] = File(...),
+    input_spectra: Optional[List[UploadFile]] = File(default=None),
     MCN_K: float = Form(20.0),
     MCN_C: float = Form(0.75),
+    CLONE_FROM: str = Form(""),
+    CLONE_KEEP: List[str] = Form([]),
 ):
     params = {
         "JOB_NAME": JOB_NAME,
@@ -380,8 +532,8 @@ async def submit_mcn(
         "MCN_C": str(MCN_C),
     }
     job = orc.create_job("mcn", params)
-    await _save_uploads(job, input_spectra, subfolder=None)
-    orc.start_job(job)
+    manifest = {"input_spectra": await _save_uploads(job, input_spectra or [], subfolder=None)}
+    await _finalize_submission(job, manifest, CLONE_FROM, CLONE_KEEP)
     return {"job_id": job.id, "status": job.status}
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
@@ -390,17 +542,24 @@ def _copy_upload(src, dest_path: Path):
     with open(dest_path, "wb") as out:
         shutil.copyfileobj(src, out, length=1024 * 1024)
 
-async def _save_uploads(job, files: List[UploadFile], subfolder: Optional[str]):
+async def _save_uploads(job, files: List[UploadFile], subfolder: Optional[str]) -> list[str]:
     dest = job.input_dir / subfolder if subfolder else job.input_dir
     dest.mkdir(exist_ok=True)
+    saved = []
     for f in files:
         if f.filename:
-            await run_in_threadpool(_copy_upload, f.file, dest / Path(f.filename).name)
+            name = Path(f.filename).name
+            await run_in_threadpool(_copy_upload, f.file, dest / name)
+            saved.append(name)
+    return saved
 
 
-async def _save_single_upload(job, file: UploadFile, name: str):
+async def _save_single_upload(job, file: Optional[UploadFile], name: str) -> list[str]:
     if file and file.filename:
+        name = Path(name).name
         await run_in_threadpool(_copy_upload, file.file, job.input_dir / name)
+        return [name]
+    return []
 
 # ── Libraries page ─────────────────────────────────────────────────────────────
 

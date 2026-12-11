@@ -7,11 +7,19 @@
   <span class="badge badge-{{ job.status }}" id="status-badge">{{ job.status | upper }}</span>
 
   <div id="cancel-zone" {% if job.status not in ['queued', 'running'] %}style="display:none;"{% endif %}>
-    <button class="btn btn-danger" onclick="cancelJob()">Cancel Job</button>
+    <button class="btn btn-danger job-action-btn" onclick="cancelJob()">Cancel Job</button>
   </div>
 
   <div id="restart-zone" {% if job.status not in ['done', 'failed', 'canceled'] %}style="display:none;"{% endif %}>
-    <button class="btn btn-primary" onclick="restartJob()">Restart Job</button>
+    <button class="btn btn-primary job-action-btn" onclick="restartJob()">Restart Job</button>
+  </div>
+
+  <div class="job-header-actions">
+    <a class="btn btn-ghost job-action-btn job-clone-btn" href="/submit/{{ job.workflow }}?clone_from={{ job.id }}"
+        title="Open the {{ job.workflow | replace('_', ' ') }} form pre-filled with this job's inputs and parameters">Clone Job</a>
+    <button class="btn btn-danger job-action-btn" id="delete-job-btn" onclick="deleteJob()"
+        title="Permanently delete this job's inputs, outputs and log"
+        {% if job.status in ['queued', 'running'] %}disabled{% endif %}>Delete Job</button>
   </div>
 </div>
 <p class="subtitle">{{ job.workflow | replace('_', ' ') | title }} &nbsp;·&nbsp; Created <span id="job-created-ts" data-iso="{{ job.created_at }}">{{ job.created_at[:16] | replace('T', ' ') }}</span></p>

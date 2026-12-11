@@ -52,6 +52,7 @@
 {% block content %}{% endblock %}
 </main>
 
+{% if prefill %}<script>window.GNPS_PREFILL = {{ prefill | tojson }};</script>{% endif %}
 <script src="/static/js/functions.js"></script>
 {% block scripts %}{% endblock %}
 </body>

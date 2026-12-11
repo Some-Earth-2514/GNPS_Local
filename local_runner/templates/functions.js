@@ -533,8 +533,13 @@ function wireSubmitForm(formId, submitBtnId, statusId, apiEndpoint, preSubmit) {
     if (status) status.textContent = '';
 
     if (typeof preSubmit === 'function') preSubmit();
+    if (typeof window._cloneBeforeSubmit === 'function') window._cloneBeforeSubmit(form);
 
     const data = new FormData(form);
+    for  (const key of new Set(data.keys())) {
+      const vals = data.getAll(key);
+      if (vals.every(v => v instanceof File && v.name === '' && v.size === 0)) data.delete(key);
+    }
     try {
       const r = await fetch(apiEndpoint, { method: 'POST', body: data });
       const d = await r.json();
@@ -552,6 +557,112 @@ function wireSubmitForm(formId, submitBtnId, statusId, apiEndpoint, preSubmit) {
     }
   });
 }
+
+function _setPrefillValue(form, key, value) {
+  const el = form.elements[key];
+  // Skip unknown keys, multi-control names (RadioNodeList), files and hidden fields
+  if (!el || !el.tagName || el.type === 'file' || el.type === 'hidden') return false;
+  if (el.type === 'checkbox') {
+    el.checked = ['1', 'true', 'on', 'yes'].includes(String(value).toLowerCase());
+    return true;
+  }
+  if (el.tagName === 'SELECT' && !Array.from(el.options).some(o => o.value === value)) return false;
+  el.value = value;
+  return true;
+}
+
+function _renderCloneBanner(form, prefill) {
+  const banner = document.createElement('div');
+  banner.className = 'clone-banner';
+  const label = prefill.source_name
+    ? `${escapeHtml(prefill.source_name)} (${escapeHtml(prefill.source_id)})`
+    : escapeHtml(prefill.source_id);
+  banner.innerHTML = `Cloned from job <a href="/job/${encodeURIComponent(prefill.source_id)}">${label}</a>` +
+    ` - adjust anything below, then submit as a new job.`;
+  form.parentNode.insertBefore(banner, form);
+}
+
+function _initKeptFiles(form, prefill) {
+  const byField = {};
+  (prefill.inputs || []).forEach(f => { (byField[f.field] = byField[f.field] || []).push(f); });
+  const kept = new Set();
+  const keptNote = `Kept from job ${escapeHtml(prefill.source_id)} · click the box to choose replacements`;
+
+  Object.entries(byField).forEach(([field, files]) => {
+    const input = form.querySelector(`input[type=file][name="${field}"]`);
+    const zone = input && input.closest('.file-drop');
+    if (!zone) return;
+    kept.add(field);
+
+    const placeholder = zone.querySelector('.file-placeholder');
+    const box = document.createElement('div');
+    box.className = 'kept-files';
+    box.innerHTML = files.map(f => `
+      <div class="kept-file-row">
+        <span class="kept-file-name">${escapeHtml(f.name)}</span>
+        <span class="kept-file-size">${formatBytes(f.size)}</span>
+      </div>`).join('') + `
+      <div class="kept-files-footer">
+        <span class="kept-files-note">${keptNote}</span>
+        <button type="button" class="btn btn-ghost btn-sm kept-file-remove">× Remove</button>
+      </div>`;
+    zone.insertBefore(box, zone.querySelector('.file-list'));
+    if (placeholder) placeholder.style.display = 'none';
+
+    const note = box.querySelector('.kept-files-note');
+    box.querySelector('.kept-file-remove').addEventListener('click', e => {
+      e.stopPropagation();          // don't open the file dialog
+      kept.delete(field);
+      box.remove();
+      if (placeholder && !input.files.length) placeholder.style.display = 'block';
+    });
+
+    // Runs after _initDropZone's own change handler
+    input.addEventListener('change', () => {
+      if (!box.isConnected) return;
+      const replacing = input.files.length > 0;
+      box.classList.toggle('replaced', replacing);
+      note.innerHTML = replacing ? 'Will be replaced by the file(s) below' : keptNote;
+      if (placeholder && !replacing) placeholder.style.display = 'none';
+    });
+  });
+
+  // Called by wireSubmitForm just before FormData is built
+  window._cloneBeforeSubmit = f => {
+    f.querySelectorAll('input.clone-hidden').forEach(el => el.remove());
+    const add = (name, value) => {
+      const h = document.createElement('input');
+      h.type = 'hidden'; h.name = name; h.value = value; h.className = 'clone-hidden';
+      f.appendChild(h);
+    };
+    add('CLONE_FROM', prefill.source_id);
+    kept.forEach(field => {
+      const inp = f.querySelector(`input[type=file][name="${field}"]`);
+      if (inp && inp.files.length === 0) add('CLONE_KEEP', field);
+    });
+  };
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+  const prefill = window.GNPS_PREFILL;
+  const form = document.getElementById('submit-form');
+  if (!prefill || !form) return;
+
+  _renderCloneBanner(form, prefill);
+
+  // MCN first: its change handler resets score/topK/max-component to defaults,
+  // so the cloned values must be applied after it has run.
+  const params = prefill.params || {};
+  const mcnKey = 'MOLECULAR_COMMUNITY_NETWORKING';
+  if (params[mcnKey] !== undefined && _setPrefillValue(form, mcnKey, params[mcnKey])) {
+    form.elements[mcnKey].dispatchEvent(new Event('change'));
+  }
+  Object.entries(params).forEach(([key, value]) => {
+    if (key !== mcnKey) _setPrefillValue(form, key, String(value));
+  });
+
+  _initKeptFiles(form, prefill);
+});
 
 /* ── ISO timestamp → locale string ──────────────────────────────────────── */
 function localiseTimestamps(selector) {
@@ -734,6 +845,8 @@ document.addEventListener('DOMContentLoaded', function () {
     const isActive = d.status === 'running' || d.status === 'queued';
     cancelZone.style.display  = isActive ? 'block' : 'none';
     restartZone.style.display = isActive ? 'none'  : 'block';
+    const deleteBtn = document.getElementById('delete-job-btn');
+    if (deleteBtn) deleteBtn.disabled = isActive;
     lastFinishedAt = d.finished_at || '';
     updateLogTs(d.status, lastFinishedAt);
     return isActive;
@@ -754,6 +867,15 @@ document.addEventListener('DOMContentLoaded', function () {
       const r = await fetch(`/api/job/${jobId}/restart`, { method: 'POST' });
       if (r.ok) window.location.reload();
       else { const e = await r.json(); alert('Error restarting: ' + (e.detail || 'Unknown')); }
+    } catch (e) { alert('Network error: ' + e.message); }
+  };
+
+  window.deleteJob = async function () {
+    if (!confirm('Delete this job permanently? Its inputs, outputs and log will be removed. This cannot be undone.')) return;
+    try {
+      const r = await fetch(`/api/job/${jobId}`, { method: 'DELETE' });
+      if (r.ok) window.location.href = '/jobs';
+      else { const e = await r.json(); alert('Error deleting: ' + (e.detail || 'Unknown')); }
     } catch (e) { alert('Network error: ' + e.message); }
   };
 

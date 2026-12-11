@@ -5,6 +5,7 @@ All subprocess calls run in WSL2/Linux context (repo is on /mnt/d/).
 """
 
 import os
+import shutil
 import uuid
 import json
 import subprocess
@@ -243,6 +244,19 @@ def reconcile_interrupted_jobs() -> int:
             f.write(f"[{now.strftime('%H:%M:%S')}] Job interrupted by server restart; marked failed.\n")
         count += 1
     return count
+
+
+def remove_job(job_id: str) -> bool:
+    """Delete a job's directory and drop it from the registry.
+    Refuses anything that does not resolve to a direct child of JOBS_ROOT."""
+    root = JOBS_ROOT.resolve()
+    job_dir = (JOBS_ROOT / job_id).resolve()
+    if job_dir.parent != root or not job_dir.is_dir():
+        return False
+    shutil.rmtree(job_dir, ignore_errors=True)
+    with _lock:
+        _jobs.pop(job_id, None)
+    return True
 
 
 def list_jobs() -> list[dict]:

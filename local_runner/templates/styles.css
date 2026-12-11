@@ -461,6 +461,12 @@ p.subtitle {
   box-shadow: 0 0 0 3px rgba(248,81,73,0.4);
 }
 
+.btn-danger {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #fff;
+}
+
 /* ── Form elements ───────────────────────────────────────────────────────── */
 label {
   display: block;
@@ -774,6 +780,82 @@ pre.log {
 .download-all-btn.ready {
   opacity: 1;
   pointer-events: auto;
+}
+
+/* — Job header actions + clone form ───────────────────────────── */
+.job-header-actions {
+    margin-left: auto;
+    display: flex;
+    gap: 24px;
+    align-items: center;
+}
+
+.job-clone-btn {
+    color: var(--accent);
+    border-color: var(--accent);
+    text-decoration: none;
+}
+
+/* Header buttons share Restart Job's box: links and buttons get the same line box,
+   and the width fits the longest label ("Restart Job", 11 monospace chars). */
+.job-action-btn {
+    min-width: calc(11ch + 34px);
+    line-height: normal;
+    text-align: center;
+}
+
+.job-action-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+    filter: none;
+    box-shadow: none;
+}
+
+.clone-banner {
+    background: var(--surface);
+    border: 1px solid var(--accent);
+    border-left-width: 3px;
+    border-radius: 6px;
+    padding: 10px 14px;
+    margin-bottom: 16px;
+    font-size: 12px;
+    color: var(--text);
+}
+
+.clone-banner a { color: var(--accent); }
+
+.kept-files { text-align: left; }
+
+.kept-file-row {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 2px 0;
+    font-size: 11px;
+    font-family: var(--font);
+    color: var(--text);
+}
+
+.kept-file-size { color: var(--muted); white-space: nowrap; }
+
+.kept-files-footer {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    margin-top: 6px;
+    font-size: 11px;
+    color: var(--muted);
+}
+
+.kept-files.replaced .kept-file-row {
+    opacity: 0.45;
+    text-decoration: line-through;
+}
+
+.kept-file-remove {
+    color: var(--danger);
+    border-color: var(--danger);
 }
 
 .timing-card {
