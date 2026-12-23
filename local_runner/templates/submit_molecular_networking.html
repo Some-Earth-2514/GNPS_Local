@@ -136,6 +136,7 @@
 {% endblock %}
 {% block scripts %}
 <script>
+(() => {
 const mcnSelect   = document.getElementById('mcn-select');
 const scoreInput  = document.querySelector('[name="SCORE_THRESHOLD"]');
 const topkInput   = document.querySelector('[name="TOPK"]');
@@ -157,5 +158,6 @@ wireSubmitForm(
   '/api/submit/molecular_networking',
   () => enforceMCNOnSubmit(scoreInput, topkInput, maxCompInput, mcnSelect)
 );
+})();
 </script>
 {% endblock %}

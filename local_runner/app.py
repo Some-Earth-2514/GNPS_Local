@@ -3,10 +3,12 @@ GNPS Local - FastAPI application
 Replaces the ProteoSAFe web frontend for single-user local use.
 """
 
+import errno
 import json
 import os
 import re
 import sys
+import time
 import uuid
 import asyncio
 import shutil
@@ -34,6 +36,115 @@ templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 _index_build_tasks: dict[str, dict] = {}  # task_id -> {status, error, start_time}
 # Library filenames currently being written to disk by an upload request (locked against delete)
 _uploading: set[str] = set()
+_uploads: dict[str, dict] = {}
+_uploads_lock = threading.Lock()
+_UPLOAD_ID_RE = re.compile(r"^[A-Za-z0-9-]{8,64}$")
+_UPLOAD_PATH = "/api/libraries/upload"
+_UPLOAD_RECORD_TTL_S = 3600
+
+_UPLOAD_ACTIVE = ("uploading", "saving")
+_STAGING_DIRNAME = ".upload-staging"
+_BUSY_MESSAGE = "Another library upload is still in progress. Wait for it to finish, then try again."
+_INTERRUPTED_MESSAGE = ("Upload interrupted: the browser stopped sending the files "
+                        "(tab closed or refreshed, or network lost). Please upload again.")
+_index_build_lock = threading.Lock()
+
+def _prune_upload_records():
+    """Forget upload records older than the TTL. Caller holds _uploads_lock."""
+    cutoff = time.time() - _UPLOAD_RECORD_TTL_S
+    for uid in [u for u, r in _uploads.items() if r["start_ts"] < cutoff and r["status"] not in _UPLOAD_ACTIVE]:
+        del _uploads[uid]
+
+def _upload_busy() -> bool:
+    """True while a library upload is transferring/saving or an index build is queued/running.
+    Caller holds _uploads_lock."""
+    if any(r["status"] in _UPLOAD_ACTIVE for r in _uploads.values()):
+        return True
+    return bool(_active_index_names())
+
+async def _send_json(send, status: int, payload: dict):
+    body = json.dumps(payload).encode()
+    await send({"type": "http.response.start", "status": status,
+                "headers": [(b"content-type", b"application/json"),
+                            (b"content-length", str(len(body)).encode())]})
+    await send({"type": "http.response.body", "body": body})
+
+class _UploadProgressMiddleware:
+    """Counts the body bytes of a library upload as they arrive.
+
+    FastAPI only calls the upload handler once the whole body has been received, so the
+    handler can't report transfer progress itself. This wraps the ASGI `receive` for that
+    one route and records bytes received under the X-Upload-Id header. The request is
+    otherwise untouched: FastAPI still parses it into UploadFile as before."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["method"] != "POST" or scope["path"] != _UPLOAD_PATH:
+            return await self.app(scope, receive, send)
+
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
+        upload_id = headers.get("x-upload-id", "")
+        if not _UPLOAD_ID_RE.match(upload_id):
+            return await self.app(scope, receive, send)  # untracked upload
+        try:
+            total = max(0, int(headers.get("content-length", "0")))
+        except ValueError:
+            total = 0
+
+        rec = {
+            "upload_id": upload_id,
+            "status": "uploading",
+            "bytes_received": 0,
+            "total_bytes": total,
+            "task_id": None,
+            "error": None,
+            "skipped": [],
+            "start_time": datetime.now().isoformat(),
+            "start_ts": time.time(),
+        }
+        with _uploads_lock:
+            _prune_upload_records()
+            if upload_id in _uploads:
+                return await self.app(scope, receive, send)  # id reused: don't clobber the record
+            busy = _upload_busy()
+            if busy:
+                # Refuse before reading the body; the record carries the reason to the tracker
+                rec["status"], rec["error"] = "error", _BUSY_MESSAGE
+            _uploads[upload_id] = rec
+        if busy:
+            return await _send_json(send, 409, {"detail": _BUSY_MESSAGE, "upload_id": upload_id})
+
+        body_done = False
+
+        async def counting_receive():
+            nonlocal body_done
+            message = await receive()
+            if message["type"] == "http.request":
+                with _uploads_lock:
+                    rec["bytes_received"] += len(message.get("body", b""))
+                if not message.get("more_body", False):
+                    body_done = True
+            elif message["type"] == "http.disconnect" and not body_done:
+                with _uploads_lock:
+                    if rec["status"] == "uploading":
+                        rec["status"] = "error"
+                        rec["error"] = _INTERRUPTED_MESSAGE
+            return message
+
+        try:
+            await self.app(scope, counting_receive, send)
+        finally:
+            # The handler moves the record on to indexing (or error); anything else is a failure
+            with _uploads_lock:
+                if rec["status"] in _UPLOAD_ACTIVE:
+                    rec["status"] = "error"
+                    rec["error"] = rec["error"] or "Upload failed on the server. Please retry."
+
+
+app.add_middleware(_UploadProgressMiddleware)
+
 
 def _get_index_tasks_file():
     """Get the path to the persisted task state file."""
@@ -578,40 +689,73 @@ async def api_list_libraries():
     return await run_in_threadpool (_libraries_with_index_state)
 
 
-@app.post("/api/libraries/upload")
-async def api_upload_libraries(files: List[UploadFile] = File(...)):
-    """Handle library uploads and trigger background index builds."""
+@app.post(_UPLOAD_PATH)
+async def api_upload_libraries(request: Request, files: List[UploadFile] = File(...)):
+    """Handle library uploads and trigger background index builds.
+    Transfer progress is recorded by _UploadProgressMiddleware under X-Upload-Id."""
+    upload_id = request.headers.get("x-upload-id", "")
+    with _uploads_lock:
+        rec = _uploads.get(upload_id)
+
+    def _fail(message: str, status: int):
+        if rec:
+            with _uploads_lock:
+                rec["status"], rec["error"] = "error", message
+        raise HTTPException(status, message)
+    
     library_dir = Path(os.environ.get("GNPS_LIBRARIES_DIR", orc.LIBRARIES_ROOT))
     library_dir.mkdir(exist_ok=True, parents=True)
 
-    # Lock every valid filename up front so none can be deleted mid-upload
-    valid = []
+    valid, skipped = [], []
     for f in files:
         if not f.filename:
             continue
         safe_name = Path(f.filename).name
         if not safe_name.lower().endswith(".mgf"):
-            continue
-        valid.append((f, safe_name))
+            skipped.append(safe_name)
+        elif any(n == safe_name for _, n in valid):
+            skipped.append(f"{safe_name} (duplicate)")
+        else:
+            valid.append((f, safe_name))
+    if rec:
+        with _uploads_lock:
+            rec["skipped"] = skipped
+
+    if not valid:
+        _fail("Only .mgf library files can be uploaded."
+              + (f" Skipped: {', '.join(skipped)}." if skipped else ""), 400)
+
+    # Lock every valid filename up front so none can be deleted mid-upload
     _uploading.update(name for _, name in valid)
+    if rec:
+        with _uploads_lock:
+            rec["status"] = "saving"
 
     saved = []
     try:
+        staging = library_dir / _STAGING_DIRNAME
+        staging.mkdir(exist_ok=True)
         for f, safe_name in valid:
-            dest = library_dir / safe_name
-            await run_in_threadpool(_copy_upload, f.file, dest)
+            try:
+                await run_in_threadpool(_stage_library_file, f.file, staging, library_dir / safe_name)
+            except OSError as e:
+                if e.errno == errno.ENOSPC:
+                    message = f"Not enough disk space to save {safe_name}."
+                else:
+                    message = f"Could not save {safe_name}: {e.strerror or e}."
+                if saved:
+                    message += f" Already saved (not indexed yet): {', '.join(saved)}."
+                _fail(message, 507 if e.errno == errno.ENOSPC else 500)
             saved.append(safe_name)
     finally:
         _uploading.difference_update(name for _, name in valid)
-
-    if not saved:
-        return {"saved": [], "message": "No valid .mgf library files uploaded."}
 
     # Trigger background index build
     task_id = str(uuid.uuid4())
     task_info = {
         "status": "queued",
         "files": saved,
+        "upload_id": upload_id,
         "start_time": datetime.now().isoformat(),
     }
     _index_build_tasks[task_id] = task_info
@@ -624,52 +768,83 @@ async def api_upload_libraries(files: List[UploadFile] = File(...)):
     )
     thread.start()
 
+    if rec:
+        with _uploads_lock:
+            rec["task_id"] = task_id
+            rec["status"] = "indexing"
+
     return {
         "saved": saved,
+        "skipped": skipped,
         "task_id": task_id,
+        "upload_id": upload_id,
         "message": f"Indexing {len(saved)} library file(s) in background..."
     }
 
 
-@app.get("/api/libraries/index-status/{task_id}")
-async def get_index_status(task_id: str):
-    """Poll status of background index build. Reloads from disk to handle server restarts."""
-    # Reload task state from disk in case server was restarted
-    _restore_task_state()
-    task = _index_build_tasks.get(task_id)
-    if not task:
-        return {"status": "not_found"}
-
-    # Check if task is stuck (building for > 30 mins = likely killed process, 100 libs take max 15 mins)
-    if task.get("status") == "building":
-        try:
-            start_time = datetime.fromisoformat(task.get("start_time", ""))
-            elapsed_sec = (datetime.now() - start_time).total_seconds()
-            if elapsed_sec > 1800:  # 30 minutes
-                task["status"] = "error"
-                task["error"] = "Indexing timed out (process likely killed). Please retry the upload."
-                _persist_task_state()
-        except (ValueError, AttributeError):
-            pass
-
-    library_dir = Path(os.environ.get("GNPS_LIBRARIES_DIR", orc.LIBRARIES_ROOT))
-    indexed = sum(1 for n in task.get("files", []) if orc.index_ready(library_dir / n))
-    return {**task, "indexed": indexed}
+def _stage_library_file(src, staging: Path, dest: Path):
+    """Write the upload to the staging folder, then rename it into place in one step."""
+    part = staging / f"{uuid.uuid4().hex}.part"
+    try:
+        _copy_upload(src, part)
+        os.replace(part, dest)
+    except BaseException:
+        part.unlink(missing_ok=True)
+        raise
 
 
-@app.get("/api/libraries/latest-upload-status")
-async def get_latest_upload_status():
-    """Get the most recent upload task status (for global notifications across pages)."""
-    _restore_task_state()
-    if not _index_build_tasks:
-        return {"task_id": None, "status": "none"}
-    # Return the most recent task by start_time
-    latest = max(_index_build_tasks.items(),
-                 key=lambda x: x[1].get("start_time", ""),
-                 default=(None, {}))
-    if latest[0] is None:
-        return {"task_id": None, "status": "none"}
-    return {"task_id": latest[0], **latest[1]}
+def _upload_view(rec: dict) -> dict:
+    """Upload record merged with its index task: one status from transfer through indexing."""
+    with _uploads_lock:
+        view = dict(rec)
+    view["saved"], view["indexed"] = [], 0
+    task = _index_build_tasks.get(view.get("task_id") or "")
+    if task:
+        library_dir = Path(os.environ.get("GNPS_LIBRARIES_DIR", orc.LIBRARIES_ROOT))
+        view["saved"] = list(task.get("files", []))
+        ready = [n for n in view["saved"] if orc.index_ready(library_dir / n)]
+        view["indexed"] = len(ready)
+        ts = task.get("status")
+        view["index_status"] = ts
+        if ts in ("queued", "building"):
+            view["status"] = "indexing"
+        elif ts == "done" and len(ready) == len(view["saved"]):
+            view["status"] = "done"
+        elif ts == "done":
+            # The build finished but some files have no index (it logs per-file errors and carries on)
+            file_errors = task.get("file_errors", {})
+            failed = [f"{n} ({file_errors[n]})" if n in file_errors else n
+                      for n in view["saved"] if n not in ready]
+            view["status"] = "error"
+            view["error"] = f"Indexed {len(ready)}/{len(view['saved'])}. Failed: {', '.join(failed)}."
+        else:
+            view["status"] = "error"
+            view["error"] = task.get("error") or "Unknown error during indexing."
+    return view
+
+
+@app.get("/api/libraries/upload-progress/{upload_id}")
+async def get_upload_progress(upload_id: str):
+    """Transfer + indexing progress for one upload (polled by every page)."""
+    with _uploads_lock:
+        rec = _uploads.get(upload_id)
+    if not rec and _UPLOAD_ID_RE.match(upload_id):
+        # In-memory record gone (server restarted): rebuild from the persisted index task
+        task_id = next((tid for tid, t in list(_index_build_tasks.items())
+                        if t.get("upload_id") == upload_id), None)
+        if task_id:
+            rec = {"upload_id": upload_id, "status": "indexing", "bytes_received": 0,
+                   "total_bytes": 0, "task_id": task_id, "error": None, "skipped": []}
+    if not rec:
+        return {"upload_id": upload_id, "status": "not_found"}
+    return await run_in_threadpool(_upload_view, rec)
+
+
+@app.get("/api/libraries/upload-busy")
+async def get_upload_busy():
+    """Whether a new library upload would be refused (one is already transferring or indexing)."""
+    with _uploads_lock:
+        return {"busy": _upload_busy()}
 
 
 @app.delete("/api/libraries/{filename}")
@@ -869,21 +1044,38 @@ def _libraries_with_index_state() -> list:
 
 def _build_indexes_background(library_dir: Path, task_id: str):
     """Run in background thread. Persists state to disk so progress survives server restarts."""
-    try:
-        _index_build_tasks[task_id]["status"] = "building"
-        _persist_task_state()
-        subprocess.run([
-            sys.executable,
-            str(Path(__file__).parent / "workflows" / "getGNPS_library_annotations_local.py"),
-            "--build_indexes",
-            "--library_dir", str(library_dir),
-        ], check=True, capture_output=True, timeout=3600)
-        _index_build_tasks[task_id]["status"] = "done"
-        _persist_task_state()
-    except Exception as e:
-        _index_build_tasks[task_id]["status"] = "error"
-        _index_build_tasks[task_id]["error"] = str(e)
-        _persist_task_state()
+    task = _index_build_tasks[task_id]
+    with _index_build_lock:  # stays "queued" while another build runs
+        try:
+            task["status"] = "building"
+            _persist_task_state()
+            result = subprocess.run([
+                sys.executable,
+                str(Path(__file__).parent / "workflows" / "getGNPS_library_annotations_local.py"),
+                "--build_indexes",
+                "--library_dir", str(library_dir),
+            ], check=True, capture_output=True, text=True, timeout=3600)
+            # The builder logs "  ERROR <file>: <reason>" per failed file and still exits 0
+            file_errors = {}
+            for line in (result.stderr or "").splitlines():
+                m = re.match(r"\s*ERROR (.+?): (.*)$", line)
+                if m:
+                    file_errors[m.group(1)] = m.group(2)
+            task["file_errors"] = file_errors
+            task["status"] = "done"
+        except subprocess.TimeoutExpired:
+            task["status"] = "error"
+            task["error"] = "Indexing took longer than 60 minutes and was stopped. Please retry the upload."
+        except subprocess.CalledProcessError as e:
+            tail = [l for l in (e.stderr or "").splitlines() if l.strip()][-3:]
+            task["status"] = "error"
+            task["error"] = ("Index build failed: " + " | ".join(tail)) if tail else \
+                f"Index build failed (exit code {e.returncode})."
+        except Exception as e:
+            task["status"] = "error"
+            task["error"] = f"Index build failed: {e}"
+        finally:
+            _persist_task_state()
 
 
 def _persist_task_state():
@@ -913,6 +1105,8 @@ def startup_event():
     """Restore task state and handle crashed tasks on server startup."""
     _restore_task_state()
     library_dir = Path(os.environ.get("GNPS_LIBRARIES_DIR", orc.LIBRARIES_ROOT))
+
+    shutil.rmtree(library_dir / _STAGING_DIRNAME, ignore_errors=True)
 
     interrupted = orc.reconcile_interrupted_jobs()
     if interrupted:

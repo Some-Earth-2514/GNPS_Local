@@ -59,6 +59,8 @@
 {% endblock %}
 {% block scripts %}
 <script>
+(() => {
 wireSubmitForm('submit-form', 'submit-btn', 'submit-status', '/api/submit/mcn');
+})();
 </script>
 {% endblock %}

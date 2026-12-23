@@ -418,7 +418,7 @@ def list_libraries() -> list:
     if not LIBRARIES_ROOT.exists():
         return []
     libs = []
-    for f in sorted(LIBRARIES_ROOT.glob("*.mgf")):
+    for f in sorted(LIBRARIES_ROOT.glob("*.mgf"), key=lambda p: (p.name.casefold(), p.name.swapcase())):
         try:
             size = f.stat().st_size
         except FileNotFoundError: # deleted between glob and stat

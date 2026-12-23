@@ -69,6 +69,8 @@
 {% endblock %}
 {% block scripts %}
 <script>
+(() => {
 wireSubmitForm('submit-form', 'submit-btn', 'submit-status', '/api/submit/mshub_gc');
+})();
 </script>
 {% endblock %}
